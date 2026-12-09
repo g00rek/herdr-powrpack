@@ -218,13 +218,16 @@ class MoveTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    session_name = None
+
     def run_move(self, hc, accounts, session=SESSION, name="bonus", sessions=None):
         """`accounts`: pid -> account name; `sessions`: pid -> claude sessionId (default SESSION)."""
         sessions = sessions or {}
         with patch.object(switchr, "_hc", hc), \
                 patch.object(switchr, "account_of", side_effect=lambda pid, kind=None: (kind or "claude", accounts.get(pid, "main"))), \
                 patch.object(switchr, "session_of", return_value=session), \
-                patch.object(switchr, "_claude_session_id", side_effect=lambda pid: sessions.get(pid, SESSION)):
+                patch.object(switchr, "_claude_session_id", side_effect=lambda pid: sessions.get(pid, SESSION)), \
+                patch.object(switchr, "_claude_session_name", return_value=self.session_name):
             return switchr.move("t1", name)
 
     def test_move_refuses_working_and_blocked(self):
@@ -374,11 +377,14 @@ class MoveTests(unittest.TestCase):
             hc = FakeHc([terminal(100), terminal(50, name="bash"), terminal(200)],
                         screens=[owner_question(0), owner_question(1), owner_question(2),
                                  copy_question(1), copy_question(0), ""])
+            self.session_name = "exe"
             result = self.run_move(hc, {200: "bonus"}, sessions={200: "copied-one"})
             self.assertTrue(result["ok"], result)
             self.assertEqual([c for c in hc.sends() if c[0] == "keys"],
                              [["keys", "t1", k] for k in ("down", "down", "enter", "up", "enter")])
             self.assertIn("copied", result["message"])
+            # The copy is named after its first prompt, so the name is set back.
+            self.assertEqual(hc.sends()[-1], ["send", "t1", "/rename exe"])
 
     def test_move_is_not_done_while_claude_asks_whose_the_conversation_is(self):
         with sandbox():

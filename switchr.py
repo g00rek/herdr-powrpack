@@ -1204,14 +1204,24 @@ def resume_argv(kind, argv, session):
     return [*kept, "--resume", session] if kind == "claude" else ["resume", session, *kept]
 
 
-def _claude_session_id(pid):
-    """sessionId from Claude's own record of a running pid (sessions/ is shared by all homes)."""
+def _claude_record(pid, field):
+    """A field of Claude's own record of a running pid (sessions/ is shared by all homes)."""
     try:
         data = json.loads((main_home("claude") / "sessions" / f"{pid}.json").read_text())
     except (OSError, ValueError):
         return None
-    value = data.get("sessionId") if isinstance(data, dict) else None
+    value = data.get(field) if isinstance(data, dict) else None
     return value if isinstance(value, str) and value else None
+
+
+def _claude_session_id(pid):
+    return _claude_record(pid, "sessionId")
+
+
+def _claude_session_name(pid):
+    """The session's name (its /rename), on one line; None when it has none."""
+    name = " ".join((_claude_record(pid, "name") or "").split())
+    return name or None
 
 
 def _codex_rollout_is_main(path):
@@ -1331,6 +1341,9 @@ def move(address, name):
         args = resume_argv(kind, foreground.get("argv") or [AGENT[kind]], session)
     except SwitchrError as error:
         return _result(False, f"Not moved: {error}. Nothing was changed.")
+    # A copied conversation is named after its first prompt plus " (Branch)",
+    # whatever -n says (checked live 2026-12-09), so the name is set again.
+    old_name = _claude_session_name(pid) if kind == "claude" else None
     stopped = []
 
     def quit_done(i):
@@ -1403,6 +1416,13 @@ def move(address, name):
                               f"within {LAUNCH_WAIT} seconds; check the terminal.")
     if copied:
         message = f"Moved to {name}; Claude copied the conversation to that account and goes on with it."
+        if old_name:
+            # Verified live: /rename typed while the agent works is applied.
+            try:
+                _hc(["send", address, f"/rename {old_name}"])
+                message += f" Its name stays {old_name}."
+            except SwitchrError as error:
+                message += f" Its name could not be set back to {old_name}: {error}."
     else:
         message = f"Moved to {name}, same conversation." if session else f"Moved to {name}."
     if stopped:
