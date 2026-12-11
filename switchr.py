@@ -1060,6 +1060,40 @@ def agent_kind(foreground):
     return None
 
 
+def _children(pid):
+    try:
+        return [int(c) for c in _proc_path(pid, f"task/{pid}/children").read_text().split()]
+    except (OSError, ValueError):
+        return []
+
+
+def _cmdline(pid):
+    try:
+        raw = _proc_path(pid, "cmdline").read_bytes()
+    except OSError:
+        return None
+    return [part.decode(errors="replace") for part in raw.split(b"\0") if part] or None
+
+
+def agent_foreground(foreground):
+    """The agent a terminal runs, as a foreground record: the foreground program
+    itself, or the one agent a wrapper shell (`bash -c ...`, as Reef's video
+    chats are opened) runs as its child; else None."""
+    if agent_kind(foreground):
+        return foreground
+    if not isinstance(foreground, dict) or not _is_shell(foreground):
+        return None
+    if "-c" not in (foreground.get("argv") or [])[1:] or not foreground.get("pid"):
+        return None  # an interactive shell: a child there is a job, not the terminal's agent
+    agents = []
+    for pid in _children(foreground["pid"]):
+        argv = _cmdline(pid)
+        if argv and agent_kind({"argv": argv}):
+            agents.append({"pid": pid, "name": _program(argv[0]), "argv": argv,
+                           "cwd": foreground.get("cwd")})
+    return agents[0] if len(agents) == 1 else None
+
+
 def _is_shell(foreground):
     if not isinstance(foreground, dict):
         return True  # nothing in the foreground
@@ -1106,7 +1140,7 @@ def which():
             info = _hc(["get", address])
         except SwitchrError:
             continue
-        foreground = info.get("foreground") or {}
+        foreground = agent_foreground(info.get("foreground")) or info.get("foreground") or {}
         kind = agent_kind(foreground) or HC_AGENTS[item["agent"]]
         pid = foreground.get("pid")
         found = account_of(pid, kind) if pid else None
@@ -1312,7 +1346,7 @@ def move(address, name):
         info = _hc(["get", address])
     except SwitchrError as error:
         return _result(False, f"Could not read that terminal: {error}")
-    foreground = info.get("foreground") or {}
+    foreground = agent_foreground(info.get("foreground")) or {}
     kind = agent_kind(foreground)
     if kind is None:
         return _result(False, "No Claude Code or Codex is running in that terminal.")
@@ -1347,7 +1381,8 @@ def move(address, name):
     stopped = []
 
     def quit_done(i):
-        if _is_shell(i.get("foreground")):
+        fg = i.get("foreground")
+        if _is_shell(fg) and agent_foreground(fg) is None:
             return True
         # A move is meant to happen: work in the background is stopped (a
         # subagent starts again by itself in the resumed session or not at all).
@@ -1368,7 +1403,7 @@ def move(address, name):
         args = [*args, restore_prompt(name, tasks)]
     line = shlex.join([str(Path(__file__).resolve()), "run", kind, name, "--", *args])
     if not quit_ok:
-        still = info.get("foreground") or {}
+        still = agent_foreground(info.get("foreground")) or {}
         if agent_kind(still) == kind and still.get("pid") == pid:
             # Not "nothing was changed": with unsent text in the input box the
             # quit command is added to it, or sent as a message. No input-clearing
@@ -1388,7 +1423,7 @@ def move(address, name):
     copied = []
 
     def arrived(i):
-        fg = i.get("foreground") or {}
+        fg = agent_foreground(i.get("foreground")) or {}
         if agent_kind(fg) != kind or not fg.get("pid"):
             return False
         if (account_of(fg["pid"], kind) or (None, None))[1] != name:

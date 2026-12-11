@@ -316,6 +316,38 @@ class MoveTests(unittest.TestCase):
                                  "--dangerously-skip-permissions", "--resume", SESSION])
             self.assertEqual(hc.sends(), [["send", "t1", "/exit"], ["send", "t1", launch]])
 
+    def test_move_takes_claude_started_by_a_wrapper_shell(self):
+        # Reef opens a video's chat as `bash -c 'export REEF_CHAT=...; "$@"; exec bash -i'
+        # reef-chat cs ...`: Herdr then sees that bash in front, Claude is its child.
+        with sandbox():
+            self.confirm_bonus()
+            wrapper = ["bash", "-c", 'export REEF_CHAT=video:X; "$@"; exec "${SHELL:-bash}" -i',
+                       "reef-chat", "cs", "--model", "sonnet"]
+            child = ["claude", "--dangerously-skip-permissions", "--model", "sonnet",
+                     "--name", "reef:X", "--session-id", "u", "Where does it stand?"]
+            hc = FakeHc([
+                terminal(100, name="bash", argv=wrapper),  # first look
+                terminal(100, name="bash", argv=wrapper),  # still quitting
+                terminal(100, name="bash", argv=["bash", "-i"]),  # the wrapper's own shell
+                terminal(200, argv=["claude"]),
+            ])
+            def children(pid):  # Claude runs under the wrapper until the third look
+                looks = sum(1 for c in hc.calls if c[0] == "get")
+                return [101] if pid == 100 and looks <= 2 else []
+
+            with patch.object(switchr, "_children", side_effect=children), \
+                    patch.object(switchr, "_cmdline", side_effect=lambda pid: child if pid == 101 else None):
+                result = self.run_move(hc, {200: "bonus"})
+            self.assertTrue(result["ok"], result)
+            launch = shlex.join([SCRIPT, "run", "claude", "bonus", "--", "--dangerously-skip-permissions",
+                                 "--model", "sonnet", "--name", "reef:X", "--resume", SESSION])
+            self.assertEqual(hc.sends(), [["send", "t1", "/exit"], ["send", "t1", launch]])
+
+    def test_an_interactive_shell_is_not_taken_for_its_background_claude(self):
+        with patch.object(switchr, "_children", return_value=[101]), \
+                patch.object(switchr, "_cmdline", return_value=["claude"]):
+            self.assertIsNone(switchr.agent_foreground({"pid": 100, "name": "bash", "argv": ["bash"]}))
+
     def test_move_goes_past_background_work_and_brings_scheduled_tasks_back(self):
         """Claude asks before quitting when work runs in the background, and
         a move that stopped there left the session to quit later with
