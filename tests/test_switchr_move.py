@@ -29,23 +29,63 @@ def terminal(pid, name="claude", argv=None, state="idle", life="live"):
             "status": {"app": "claude-code", "state": state}}
 
 
-class FakeHc:
-    """Scripted `hc`: `gets` is consumed one per `get`; the last one repeats."""
+# Claude Code 2.1.340's answer to /exit while it has work in the background,
+# copied from a live screen (2026-12-09, a throwaway session with one
+# session-only scheduled task).
+BACKGROUND_DIALOG = """\
+  Background work is running
+  The following will stop when you exit:
+  scheduled task · every day at 5:07 AM · say hi
+  agent · Reviewing the funnels page
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+  Enter to confirm · Esc to cancel
+"""
 
-    def __init__(self, gets):
+
+# What Claude Code 2.1.340 asks when it resumes a conversation started on
+# another account, and the confirmation after its third choice; copied from
+# live screens on 2026-12-09.
+def owner_question(cursor):
+    choices = ["Exit Claude Code", "Change login", "Copy to claude@tasteray.com (TasteRay) and continue"]
+    return ("  This session belongs to another account\n  Started as    another account\n"
+            "  Logged in as  claude@tasteray.com (TasteRay)\n"
+            + "".join(f"  {'❯' if i == cursor else ' '} {c}\n" for i, c in enumerate(choices))
+            + "  Enter to confirm · Esc to exit\n")
+
+
+def copy_question(cursor):
+    choices = ["Continue", "Go Back"]
+    return ("  Copy this session to claude@tasteray.com (TasteRay)?\n  Continuing this conversation "
+            "in a new account shares its history, including the files that Claude read, with that "
+            "account. Its organization's admins may be able to read it.\n"
+            + "".join(f"  {'❯' if i == cursor else ' '} {c}\n" for i, c in enumerate(choices))
+            + "  Enter to confirm · Esc to cancel\n")
+
+
+class FakeHc:
+    """Scripted `hc`: `gets` and `screens` are consumed one per `get` / `read`;
+    the last one repeats."""
+
+    def __init__(self, gets, screens=("",)):
         self.gets = list(gets)
+        self.screens = list(screens)
         self.calls = []
 
     def __call__(self, args):
         self.calls.append(list(args))
         if args[0] == "get":
             return self.gets.pop(0) if len(self.gets) > 1 else self.gets[0]
-        if args[0] == "send":
+        if args[0] == "read":
+            text = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
+            return {"complete": True, "how": "screen", "text": text}
+        if args[0] in ("send", "keys"):
             return {"started": True}
         raise AssertionError(args)
 
     def sends(self):
-        return [c for c in self.calls if c[0] == "send"]
+        return [c for c in self.calls if c[0] in ("send", "keys")]
 
 
 class ResumeArgvTests(unittest.TestCase):
@@ -178,13 +218,16 @@ class MoveTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    session_name = None
+
     def run_move(self, hc, accounts, session=SESSION, name="bonus", sessions=None):
         """`accounts`: pid -> account name; `sessions`: pid -> claude sessionId (default SESSION)."""
         sessions = sessions or {}
         with patch.object(switchr, "_hc", hc), \
                 patch.object(switchr, "account_of", side_effect=lambda pid, kind=None: (kind or "claude", accounts.get(pid, "main"))), \
                 patch.object(switchr, "session_of", return_value=session), \
-                patch.object(switchr, "_claude_session_id", side_effect=lambda pid: sessions.get(pid, SESSION)):
+                patch.object(switchr, "_claude_session_id", side_effect=lambda pid: sessions.get(pid, SESSION)), \
+                patch.object(switchr, "_claude_session_name", return_value=self.session_name):
             return switchr.move("t1", name)
 
     def test_move_refuses_working_and_blocked(self):
@@ -272,6 +315,118 @@ class MoveTests(unittest.TestCase):
             launch = shlex.join([SCRIPT, "run", "claude", "bonus", "--",
                                  "--dangerously-skip-permissions", "--resume", SESSION])
             self.assertEqual(hc.sends(), [["send", "t1", "/exit"], ["send", "t1", launch]])
+
+    def test_move_takes_claude_started_by_a_wrapper_shell(self):
+        # Reef opens a video's chat as `bash -c 'export REEF_CHAT=...; "$@"; exec bash -i'
+        # reef-chat cs ...`: Herdr then sees that bash in front, Claude is its child.
+        with sandbox():
+            self.confirm_bonus()
+            wrapper = ["bash", "-c", 'export REEF_CHAT=video:X; "$@"; exec "${SHELL:-bash}" -i',
+                       "reef-chat", "cs", "--model", "sonnet"]
+            child = ["claude", "--dangerously-skip-permissions", "--model", "sonnet",
+                     "--name", "reef:X", "--session-id", "u", "Where does it stand?"]
+            hc = FakeHc([
+                terminal(100, name="bash", argv=wrapper),  # first look
+                terminal(100, name="bash", argv=wrapper),  # still quitting
+                terminal(100, name="bash", argv=["bash", "-i"]),  # the wrapper's own shell
+                terminal(200, argv=["claude"]),
+            ])
+            def children(pid):  # Claude runs under the wrapper until the third look
+                looks = sum(1 for c in hc.calls if c[0] == "get")
+                return [101] if pid == 100 and looks <= 2 else []
+
+            with patch.object(switchr, "_children", side_effect=children), \
+                    patch.object(switchr, "_cmdline", side_effect=lambda pid: child if pid == 101 else None):
+                result = self.run_move(hc, {200: "bonus"})
+            self.assertTrue(result["ok"], result)
+            launch = shlex.join([SCRIPT, "run", "claude", "bonus", "--", "--dangerously-skip-permissions",
+                                 "--model", "sonnet", "--name", "reef:X", "--resume", SESSION])
+            self.assertEqual(hc.sends(), [["send", "t1", "/exit"], ["send", "t1", launch]])
+
+    def test_an_interactive_shell_is_not_taken_for_its_background_claude(self):
+        with patch.object(switchr, "_children", return_value=[101]), \
+                patch.object(switchr, "_cmdline", return_value=["claude"]):
+            self.assertIsNone(switchr.agent_foreground({"pid": 100, "name": "bash", "argv": ["bash"]}))
+
+    def test_move_goes_past_background_work_and_brings_scheduled_tasks_back(self):
+        """Claude asks before quitting when work runs in the background, and
+        a move that stopped there left the session to quit later with
+        nothing started after it (exe / daily assistant, 2026-12-09). A move
+        is meant to happen: Switchr stops the work, and since a scheduled
+        task does not survive a restart, the moved session sets it up again."""
+        with sandbox():
+            self.confirm_bonus()
+            hc = FakeHc([
+                terminal(100),  # first look
+                terminal(100),  # asking about the background work
+                terminal(50, name="bash", argv=["/usr/bin/bash"]),
+                terminal(200),
+            ], screens=[BACKGROUND_DIALOG, ""])
+            result = self.run_move(hc, {200: "bonus"})
+            self.assertTrue(result["ok"], result)
+            sends = hc.sends()
+            self.assertEqual(sends[:2], [["send", "t1", "/exit"], ["keys", "t1", "enter"]])
+            launch = shlex.split(sends[2][2])
+            self.assertEqual(launch[:6], [SCRIPT, "run", "claude", "bonus", "--", "--resume"])
+            self.assertEqual(launch[6], SESSION)
+            prompt = launch[7]
+            self.assertIn("every day at 5:07 AM · say hi", prompt)
+            self.assertIn("CronList", prompt)
+            self.assertNotIn("Reviewing the funnels page", prompt)
+            self.assertEqual(len(sends), 3)
+            self.assertIn("every day at 5:07 AM · say hi", result["message"])
+
+    def test_move_stops_other_background_work_without_bringing_it_back(self):
+        with sandbox():
+            self.confirm_bonus()
+            screen = BACKGROUND_DIALOG.replace("  scheduled task · every day at 5:07 AM · say hi\n", "")
+            hc = FakeHc([terminal(100), terminal(100), terminal(50, name="bash"), terminal(200)],
+                        screens=[screen, ""])
+            result = self.run_move(hc, {200: "bonus"})
+            self.assertTrue(result["ok"], result)
+            launch = shlex.join([SCRIPT, "run", "claude", "bonus", "--", "--resume", SESSION])
+            self.assertEqual(hc.sends(), [["send", "t1", "/exit"], ["keys", "t1", "enter"],
+                                          ["send", "t1", launch]])
+
+    def test_move_answers_the_question_once_and_only_on_its_first_choice(self):
+        with sandbox():
+            self.confirm_bonus()
+            elsewhere = BACKGROUND_DIALOG.replace("❯ 1.", "  1.").replace("    3. Stay", "  ❯ 3. Stay")
+            hc = FakeHc([terminal(100, state="done")], screens=[elsewhere])
+            self.assertFalse(self.run_move(hc, {})["ok"])
+            self.assertEqual(hc.sends(), [["send", "t1", "/exit"]])
+            hc = FakeHc([terminal(100, state="done")], screens=[BACKGROUND_DIALOG])
+            self.assertFalse(self.run_move(hc, {})["ok"])
+            self.assertEqual(hc.sends(), [["send", "t1", "/exit"], ["keys", "t1", "enter"]])
+
+    def test_move_copies_the_conversation_when_claude_asks_whose_it_is(self):
+        """Resumed on another account, Claude asks whose the conversation is
+        and waits; Switchr reported the move done while it sat there. Its
+        third choice copies the conversation to the new account, under a new
+        session id, and continues it."""
+        with sandbox():
+            self.confirm_bonus()
+            hc = FakeHc([terminal(100), terminal(50, name="bash"), terminal(200)],
+                        screens=[owner_question(0), owner_question(1), owner_question(2),
+                                 copy_question(1), copy_question(0), ""])
+            self.session_name = "exe"
+            result = self.run_move(hc, {200: "bonus"}, sessions={200: "copied-one"})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual([c for c in hc.sends() if c[0] == "keys"],
+                             [["keys", "t1", k] for k in ("down", "down", "enter", "up", "enter")])
+            self.assertIn("copied", result["message"])
+            # The copy is named after its first prompt, so the name is set back.
+            self.assertEqual(hc.sends()[-1], ["send", "t1", "/rename exe"])
+
+    def test_move_is_not_done_while_claude_asks_whose_the_conversation_is(self):
+        with sandbox():
+            self.confirm_bonus()
+            stuck = "  This session belongs to another account\n  ❯ Exit Claude Code\n  Enter to confirm\n"
+            hc = FakeHc([terminal(100), terminal(50, name="bash"), terminal(200)],
+                        screens=[stuck])
+            result = self.run_move(hc, {200: "bonus"})
+            self.assertFalse(result["ok"], result)
+            self.assertIn("could not confirm", result["message"])
 
     def test_move_refuses_unknown_flag_before_a_word(self):
         with sandbox():

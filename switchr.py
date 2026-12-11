@@ -936,6 +936,77 @@ QUIT_WAIT = 20
 LAUNCH_WAIT = 30
 POLL = 0.25
 
+# Claude Code asks before /exit when work runs in the background, and quits
+# only once that is answered. Screen copied live 2026-12-09 from 2.1.340 (one
+# session-only scheduled task):
+#
+#   Background work is running
+#   The following will stop when you exit:
+#   scheduled task · every day at 5:07 AM · say hi
+#   ❯ 1. Exit and stop tasks
+#     2. Move to background and exit
+#     3. Stay
+#
+# Enter on the first choice quits and prints "Stopped scheduled task: …".
+# Session-only scheduled tasks do not come back with --resume (checked the
+# same day: CronList answered "No scheduled jobs." after resuming).
+STOP_QUESTION = "Background work is running"
+STOP_LIST = "The following will stop when you exit:"
+STOP_CHOICE = re.compile(r"^\s*❯\s*1\.\s*Exit and stop tasks\s*$", re.M)
+SCHEDULED = "scheduled task · "
+
+# Resumed on another account, Claude Code 2.1.340 asks whose the conversation
+# is and waits (live screens, 2026-12-09):
+#
+#   This session belongs to another account
+#   Started as    another account
+#   Logged in as  claude@tasteray.com (TasteRay)
+#   ❯ Exit Claude Code
+#     Change login
+#     Copy to claude@tasteray.com (TasteRay) and continue
+#
+# and after the third choice:
+#
+#   Copy this session to claude@tasteray.com (TasteRay)?
+#   Continuing this conversation in a new account shares its history, …
+#     Continue
+#   ❯ Go Back
+#
+# "Continue" goes on with a copy of the conversation under a new session id.
+# Arrow keys sent together with enter in one `hc keys` were not all taken,
+# so Switchr presses one key per look at the screen.
+QUESTIONS = (
+    ("This session belongs to another account",
+     ("Exit Claude Code", "Change login", re.compile(r"Copy to .+ and continue")), 2),
+    ("Copy this session to ", ("Continue", "Go Back"), 0),
+)
+
+
+def next_key(screen):
+    """The key that moves Claude's ownership questions on towards copying the
+    conversation; None when no such question is on screen, "" when one is
+    but its choices cannot be read."""
+    if not isinstance(screen, str):
+        return None
+    for title, choices, wanted in QUESTIONS:
+        if title not in screen:
+            continue
+        found = []  # (choice index, has the cursor)
+        for line in screen.partition(title)[2].splitlines():
+            text = line.strip()
+            cursor = text.startswith("❯")
+            text = text.lstrip("❯").strip()
+            for index, choice in enumerate(choices):
+                if (choice.fullmatch(text) if isinstance(choice, re.Pattern) else text == choice):
+                    found.append((index, cursor))
+        if [index for index, _ in found] != list(range(len(choices))):
+            return ""
+        at = next((index for index, cursor in found if cursor), None)
+        if at is None:
+            return ""
+        return "enter" if at == wanted else ("down" if at < wanted else "up")
+    return None
+
 # Codex session of a running pid, verified live 2026-11-13 on codex-cli
 # 0.168.0: no rollout exists until the first message; afterwards the process
 # keeps `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-<time>-<uuid>.jsonl` open,
@@ -989,6 +1060,40 @@ def agent_kind(foreground):
     return None
 
 
+def _children(pid):
+    try:
+        return [int(c) for c in _proc_path(pid, f"task/{pid}/children").read_text().split()]
+    except (OSError, ValueError):
+        return []
+
+
+def _cmdline(pid):
+    try:
+        raw = _proc_path(pid, "cmdline").read_bytes()
+    except OSError:
+        return None
+    return [part.decode(errors="replace") for part in raw.split(b"\0") if part] or None
+
+
+def agent_foreground(foreground):
+    """The agent a terminal runs, as a foreground record: the foreground program
+    itself, or the one agent a wrapper shell (`bash -c ...`, as Reef's video
+    chats are opened) runs as its child; else None."""
+    if agent_kind(foreground):
+        return foreground
+    if not isinstance(foreground, dict) or not _is_shell(foreground):
+        return None
+    if "-c" not in (foreground.get("argv") or [])[1:] or not foreground.get("pid"):
+        return None  # an interactive shell: a child there is a job, not the terminal's agent
+    agents = []
+    for pid in _children(foreground["pid"]):
+        argv = _cmdline(pid)
+        if argv and agent_kind({"argv": argv}):
+            agents.append({"pid": pid, "name": _program(argv[0]), "argv": argv,
+                           "cwd": foreground.get("cwd")})
+    return agents[0] if len(agents) == 1 else None
+
+
 def _is_shell(foreground):
     if not isinstance(foreground, dict):
         return True  # nothing in the foreground
@@ -1035,7 +1140,7 @@ def which():
             info = _hc(["get", address])
         except SwitchrError:
             continue
-        foreground = info.get("foreground") or {}
+        foreground = agent_foreground(info.get("foreground")) or info.get("foreground") or {}
         kind = agent_kind(foreground) or HC_AGENTS[item["agent"]]
         pid = foreground.get("pid")
         found = account_of(pid, kind) if pid else None
@@ -1133,14 +1238,24 @@ def resume_argv(kind, argv, session):
     return [*kept, "--resume", session] if kind == "claude" else ["resume", session, *kept]
 
 
-def _claude_session_id(pid):
-    """sessionId from Claude's own record of a running pid (sessions/ is shared by all homes)."""
+def _claude_record(pid, field):
+    """A field of Claude's own record of a running pid (sessions/ is shared by all homes)."""
     try:
         data = json.loads((main_home("claude") / "sessions" / f"{pid}.json").read_text())
     except (OSError, ValueError):
         return None
-    value = data.get("sessionId") if isinstance(data, dict) else None
+    value = data.get(field) if isinstance(data, dict) else None
     return value if isinstance(value, str) and value else None
+
+
+def _claude_session_id(pid):
+    return _claude_record(pid, "sessionId")
+
+
+def _claude_session_name(pid):
+    """The session's name (its /rename), on one line; None when it has none."""
+    name = " ".join((_claude_record(pid, "name") or "").split())
+    return name or None
 
 
 def _codex_rollout_is_main(path):
@@ -1185,6 +1300,29 @@ def session_of(kind, pid):
     return max(found)[1] if found else None
 
 
+def background_work(screen):
+    """What Claude's quit question says will stop, while that question is on
+    screen with its first choice (stop it and quit) selected; else None."""
+    if not isinstance(screen, str) or STOP_QUESTION not in screen or not STOP_CHOICE.search(screen):
+        return None
+    work = []
+    for line in screen.partition(STOP_LIST)[2].splitlines():
+        line = line.strip()
+        if re.match(r"(❯\s*)?\d+\.", line):
+            break
+        if line:
+            work.append(line)
+    return work
+
+
+def restore_prompt(name, tasks):
+    """The first message of a moved session whose scheduled tasks stopped on the way."""
+    listed = "; ".join(task.removeprefix(SCHEDULED) for task in tasks)
+    return (f"Switchr moved this session to the {name} account. Quitting stopped these scheduled "
+            f"tasks: {listed}. Call CronList, then set up again, exactly as before (same schedule, "
+            "same prompt, same kind), each one that is missing. Then say in one line which are back.")
+
+
 def _result(ok, message):
     return {"ok": ok, "message": message}
 
@@ -1202,12 +1340,13 @@ def _wait(address, done, seconds):
 
 
 def move(address, name):
-    """Quit the idle agent in `address` and start it again on account `name`, same conversation."""
+    """Quit the idle agent in `address` and start it again on account `name`, same conversation.
+    Work it runs in the background is stopped; its scheduled tasks are set up again."""
     try:
         info = _hc(["get", address])
     except SwitchrError as error:
         return _result(False, f"Could not read that terminal: {error}")
-    foreground = info.get("foreground") or {}
+    foreground = agent_foreground(info.get("foreground")) or {}
     kind = agent_kind(foreground)
     if kind is None:
         return _result(False, "No Claude Code or Codex is running in that terminal.")
@@ -1236,14 +1375,35 @@ def move(address, name):
         args = resume_argv(kind, foreground.get("argv") or [AGENT[kind]], session)
     except SwitchrError as error:
         return _result(False, f"Not moved: {error}. Nothing was changed.")
-    line = shlex.join([str(Path(__file__).resolve()), "run", kind, name, "--", *args])
+    # A copied conversation is named after its first prompt plus " (Branch)",
+    # whatever -n says (checked live 2026-12-09), so the name is set again.
+    old_name = _claude_session_name(pid) if kind == "claude" else None
+    stopped = []
+
+    def quit_done(i):
+        fg = i.get("foreground")
+        if _is_shell(fg) and agent_foreground(fg) is None:
+            return True
+        # A move is meant to happen: work in the background is stopped (a
+        # subagent starts again by itself in the resumed session or not at all).
+        if kind == "claude" and not stopped:
+            work = background_work(_hc(["read", address, "--lines", "0"]).get("text"))
+            if work is not None:
+                _hc(["keys", address, "enter"])
+                stopped.extend(work or ["background work"])
+        return False
+
     try:
         _hc(["send", address, QUIT[kind]])
-        quit_ok, info = _wait(address, lambda i: _is_shell(i.get("foreground")), QUIT_WAIT)
+        quit_ok, info = _wait(address, quit_done, QUIT_WAIT)
     except SwitchrError as error:
         return _result(False, f"Could not quit the agent: {error}")
+    tasks = [work for work in stopped if work.startswith(SCHEDULED)]
+    if tasks and session:
+        args = [*args, restore_prompt(name, tasks)]
+    line = shlex.join([str(Path(__file__).resolve()), "run", kind, name, "--", *args])
     if not quit_ok:
-        still = info.get("foreground") or {}
+        still = agent_foreground(info.get("foreground")) or {}
         if agent_kind(still) == kind and still.get("pid") == pid:
             # Not "nothing was changed": with unsent text in the input box the
             # quit command is added to it, or sent as a message. No input-clearing
@@ -1260,13 +1420,24 @@ def move(address, name):
         return _result(False, "The terminal closed when the agent quit. To continue on "
                               f"{name}, run in a new terminal: {line}")
 
+    copied = []
+
     def arrived(i):
-        fg = i.get("foreground") or {}
+        fg = agent_foreground(i.get("foreground")) or {}
         if agent_kind(fg) != kind or not fg.get("pid"):
             return False
         if (account_of(fg["pid"], kind) or (None, None))[1] != name:
             return False
-        return kind != "claude" or session is None or _claude_session_id(fg["pid"]) == session
+        if kind != "claude":
+            return True
+        key = next_key(_hc(["read", address, "--lines", "0"]).get("text"))
+        if key is not None:
+            if key:
+                _hc(["keys", address, key])
+                copied.append(key)
+            return False
+        # Copied to the new account, the conversation goes on under a new id.
+        return session is None or bool(copied) or _claude_session_id(fg["pid"]) == session
 
     try:
         _hc(["send", address, line])
@@ -1278,7 +1449,22 @@ def move(address, name):
         what = "the same conversation" if session else "it"
         return _result(False, f"Started on {name}, but could not confirm {what} "
                               f"within {LAUNCH_WAIT} seconds; check the terminal.")
-    return _result(True, f"Moved to {name}, same conversation." if session else f"Moved to {name}.")
+    if copied:
+        message = f"Moved to {name}; Claude copied the conversation to that account and goes on with it."
+        if old_name:
+            # Verified live: /rename typed while the agent works is applied.
+            try:
+                _hc(["send", address, f"/rename {old_name}"])
+                message += f" Its name stays {old_name}."
+            except SwitchrError as error:
+                message += f" Its name could not be set back to {old_name}: {error}."
+    else:
+        message = f"Moved to {name}, same conversation." if session else f"Moved to {name}."
+    if stopped:
+        message += f" Stopped on the way: {'; '.join(stopped)}."
+    if tasks and session:
+        message += " The session was asked to set its scheduled tasks up again."
+    return _result(True, message)
 
 
 # --------------------------------------------------------------------- CLI
